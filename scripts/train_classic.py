@@ -1,112 +1,102 @@
-# scripts/train_classical.py
-from pathlib import Path
-import pickle
-import sys
+"""Melatih model metode klasik (hanya train set).
 
-import cv2
+    uv run python scripts/train_classic.py            # kedua tugas
+    uv run python scripts/train_classic.py --task rps
+
+Keluaran: models/classic/rps_svm.pkl dan models/classic/cards_clf.pkl
+"""
+
+from __future__ import annotations
+
+import argparse
+import pickle
+import time
+
 import numpy as np
 from sklearn.cluster import MiniBatchKMeans
 
-sys.path.append(str(Path(__file__).resolve().parents[1]))
-from src.classic_rps import RPS_CLASSES, build_rps_classifier, extract_hand_crop, extract_rps_features, segment_hand
-from src.classic_cards import (
-    CARD_CLASSES_52,
+from tugas4.classic.cards import (
     build_bovw_feature,
     build_card_classifier,
     extract_sift_descriptors,
     extract_warped_card,
 )
+from tugas4.classic.rps import build_rps_classifier, extract_hand_crop, extract_rps_features, segment_hand
+from tugas4.config import TASKS
+from tugas4.dataset import check_class_names, load_split
+from tugas4.detection import imread_unicode
 
 
-def load_yolo_split(split_dir: Path, class_names: list[str], use_bbox_crop: bool = False):
-    images_dir = split_dir / "images"
-    labels_dir = split_dir / "labels"
-    X, y = [], []
+def iter_train_images(task_key: str):
+    """Citra utuh train set (tanpa crop bbox, agar konsisten dengan inferensi) + class_id.
 
-    for img_path in sorted(images_dir.iterdir()):
-        if img_path.suffix.lower() not in {".jpg", ".jpeg", ".png"}:
-            continue
-        lbl_path = labels_dir / f"{img_path.stem}.txt"
-        if not lbl_path.exists():
-            continue
-
-        lines = [ln.strip() for ln in lbl_path.read_text().splitlines() if ln.strip()]
-        if not lines:
-            continue
-
-        cls_id = int(lines[0].split()[0])
-        if cls_id < 0 or cls_id >= len(class_names):
-            continue
-
-        img = cv2.imread(str(img_path))
-        if img is None:
-            continue
-
-        if use_bbox_crop:
-            _, xc, yc, w, h = map(float, lines[0].split()[:5])
-            ih, iw = img.shape[:2]
-            x1 = max(0, int((xc - w / 2) * iw))
-            x2 = min(iw, int((xc + w / 2) * iw))
-            y1 = max(0, int((yc - h / 2) * ih))
-            y2 = min(ih, int((yc + h / 2) * ih))
-            if x2 > x1 and y2 > y1:
-                img = img[y1:y2, x1:x2]
-
-        X.append(img)
-        y.append(cls_id)
-
-    return X, np.array(y, dtype=np.int64)
+    Dibaca satu per satu agar memori tidak penuh (3640 citra kartu = ~5 GB bila dimuat sekaligus).
+    """
+    task = TASKS[task_key]
+    check_class_names(task)
+    for s in load_split(task, "train"):
+        img = imread_unicode(str(s.image))
+        if img is not None:
+            yield img, s.class_id
 
 
-def main(dataset_root: str = "dataset", artifacts_dir: str = "artifacts"):
-    root = Path(dataset_root)
-    out_dir = Path(artifacts_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. Train RPS (hanya train set, tanpa bbox crop agar konsisten dengan inferensi)
-    rps_imgs, rps_y = load_yolo_split(root / "rock-paper-scissors" / "train", RPS_CLASSES, use_bbox_crop=False)
-    rps_feats = []
-    for im in rps_imgs:
+def train_rps() -> None:
+    task = TASKS["rps"]
+    feats, y = [], []
+    for im, cls in iter_train_images("rps"):
         mask, _ = segment_hand(im)
         crop = extract_hand_crop(im, mask)
         feat, _ = extract_rps_features(crop)
-        rps_feats.append(feat)
-    rps_clf = build_rps_classifier()
-    rps_clf.fit(np.vstack(rps_feats), rps_y)
-    with open(out_dir / "rps_svm.pkl", "wb") as f:
-        pickle.dump(rps_clf, f)
+        feats.append(feat)
+        y.append(cls)
+    y = np.array(y, dtype=np.int64)
+    clf = build_rps_classifier()
+    clf.fit(np.vstack(feats), y)
+    task.classic_model.parent.mkdir(parents=True, exist_ok=True)
+    with open(task.classic_model, "wb") as f:
+        pickle.dump(clf, f)
+    print(f"[rps] {len(y)} citra latih -> {task.classic_model}")
 
-    # 2. Train Cards 52 kelas dengan SIFT + Bag of Visual Words (hanya train set)
-    card_imgs, card_y = load_yolo_split(root / "playing-cards" / "train", CARD_CLASSES_52, use_bbox_crop=False)
-    warped_cards = []
-    all_descs = []
-    per_img_descs = []
-    for im in card_imgs:
-        warped, _ = extract_warped_card(im)
+
+def train_cards() -> None:
+    task = TASKS["cards"]
+    warped_cards, per_img_descs, all_descs, y = [], [], [], []
+    for im, cls in iter_train_images("cards"):
+        warped, _, _ = extract_warped_card(im)  # hanya kartu 200x300 yang disimpan
         desc, _ = extract_sift_descriptors(warped)
         warped_cards.append(warped)
         per_img_descs.append(desc)
+        y.append(cls)
         if len(desc) > 0:
             all_descs.append(desc)
+    y = np.array(y, dtype=np.int64)
 
-    stacked_descs = np.vstack(all_descs)
-    if len(stacked_descs) > 50000:
+    stacked = np.vstack(all_descs)
+    if len(stacked) > 50000:
         rng = np.random.default_rng(42)
-        idx = rng.choice(len(stacked_descs), size=50000, replace=False)
-        stacked_descs = stacked_descs[idx]
+        stacked = stacked[rng.choice(len(stacked), size=50000, replace=False)]
 
     kmeans = MiniBatchKMeans(n_clusters=128, random_state=42, batch_size=2048, n_init=3)
-    kmeans.fit(stacked_descs)
+    kmeans.fit(stacked)
 
-    card_feats = [
-        build_bovw_feature(w, d, kmeans) for w, d in zip(warped_cards, per_img_descs)
-    ]
-    card_clf = build_card_classifier()
-    card_clf.fit(np.vstack(card_feats), card_y)
-    with open(out_dir / "cards_clf.pkl", "wb") as f:
-        pickle.dump({"kmeans": kmeans, "clf": card_clf}, f)
+    feats = [build_bovw_feature(w, d, kmeans) for w, d in zip(warped_cards, per_img_descs)]
+    clf = build_card_classifier()
+    clf.fit(np.vstack(feats), y)
+    task.classic_model.parent.mkdir(parents=True, exist_ok=True)
+    with open(task.classic_model, "wb") as f:
+        pickle.dump({"kmeans": kmeans, "clf": clf}, f)
+    print(f"[cards] {len(y)} citra latih -> {task.classic_model}")
 
-    print("Selesai melatih model klasik pada train set.")
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--task", choices=list(TASKS) + ["all"], default="all")
+    args = ap.parse_args()
+    for key, fn in (("rps", train_rps), ("cards", train_cards)):
+        if args.task in (key, "all"):
+            t0 = time.perf_counter()
+            fn()
+            print(f"[{key}] selesai dalam {time.perf_counter() - t0:.1f} s")
 
 
 if __name__ == "__main__":
