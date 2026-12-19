@@ -1,0 +1,15 @@
+[project]
+name = "tugas4-if4073"
+version = "0.1.0"
+description = "Pengenalan Gestur RPS dan Kartu Remi (Klasik & YOLO) IF4073"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26.0",
+    "opencv-python>=4.9.0",
+    "pyyaml>=6.0",
+    "scikit-image>=0.22.0",
+    "scikit-learn>=1.4.0",
+]
+
+[dependency-groups]
+dev = []
