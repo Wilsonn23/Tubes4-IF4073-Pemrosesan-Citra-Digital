@@ -1,3 +1,5 @@
+"""Metode klasik kartu remi: segmentasi kartu + koreksi perspektif -> SIFT BoVW + histogram HSV -> LogReg."""
+
 from dataclasses import dataclass
 import time
 from typing import Dict, List, Optional, Tuple
@@ -9,34 +11,43 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
-RANKS = ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"]
-SUITS = ["H", "D", "C", "S"]  # Hearts, Diamonds, Clubs, Spades
-CARD_CLASSES_52: List[str] = [f"{r}{s}" for s in SUITS for r in RANKS]
+from ..config import CARD_CLASSES  # urutan = data.yaml: 10C, 10D, ..., QS
+
+CARD_CLASSES_52: List[str] = CARD_CLASSES
 
 
 @dataclass
 class CardPredictionResult:
     label: str
+    class_id: int
     confidence: float
+    box: Tuple[int, int, int, int]  # x1, y1, x2, y2 dari kontur kartu (seluruh citra jika gagal)
     elapsed_ms: float
     intermediates: Dict[str, np.ndarray]
 
 
 def _order_points(pts: np.ndarray) -> np.ndarray:
-    """Mengurutkan 4 titik sudut: [top-left, top-right, bottom-right, bottom-left]."""
-    rect = np.zeros((4, 2), dtype="float32")
-    s = pts.sum(axis=1)
-    rect[0] = pts[np.argmin(s)]
-    rect[2] = pts[np.argmax(s)]
+    """Mengurutkan 4 titik sudut: [top-left, top-right, bottom-right, bottom-left].
 
-    diff = np.diff(pts, axis=1)
-    rect[1] = pts[np.argmin(diff)]
-    rect[3] = pts[np.argmax(diff)]
-    return rect
+    Titik diurutkan searah jarum jam berdasarkan sudut terhadap titik pusat, lalu diputar agar
+    dimulai dari titik dengan x+y terkecil. (Heuristik argmin/argmax x+y dan y-x saja bisa memilih
+    titik yang sama dua kali untuk kartu yang miring ~45 derajat -> homografi degenerate.)
+    """
+    pts = np.asarray(pts, dtype="float32").reshape(4, 2)
+    center = pts.mean(axis=0)
+    angles = np.arctan2(pts[:, 1] - center[1], pts[:, 0] - center[0])
+    rect = pts[np.argsort(angles)]
+    start = int(np.argmin(rect.sum(axis=1)))
+    return np.roll(rect, -start, axis=0)
 
 
-def extract_warped_card(bgr_img: np.ndarray, width: int = 200, height: int = 300) -> Tuple[np.ndarray, np.ndarray]:
-    """Mendeteksi kontur kartu (segmentasi warna putih kartu + morfologi) dan koreksi perspektif."""
+def extract_warped_card(
+    bgr_img: np.ndarray, width: int = 200, height: int = 300
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Mendeteksi kontur kartu (segmentasi warna putih kartu + morfologi) dan koreksi perspektif.
+
+    Mengembalikan (kartu hasil warp, visualisasi kontur, 4 titik sudut kartu atau None).
+    """
     hsv = cv2.cvtColor(bgr_img, cv2.COLOR_BGR2HSV)
     # Kartu remi umumnya terang (V tinggi) dan tidak terlalu jenuh (S rendah)
     white_mask = cv2.inRange(hsv, np.array([0, 0, 145]), np.array([180, 80, 255]))
@@ -76,11 +87,24 @@ def extract_warped_card(bgr_img: np.ndarray, width: int = 200, height: int = 300
             dtype="float32",
         )
         M = cv2.getPerspectiveTransform(_order_points(card_quad), dst)
-        warped = cv2.warpPerspective(bgr_img, M, (width, height))
-    else:
+        if np.isfinite(M).all() and abs(np.linalg.det(M)) > 1e-12:
+            warped = cv2.warpPerspective(bgr_img, M, (width, height))
+        else:  # sudut degenerate (titik berimpit) -> anggap kartu tidak ditemukan
+            card_quad = None
+    if card_quad is None:
         warped = cv2.resize(bgr_img, (width, height), interpolation=cv2.INTER_AREA)
 
-    return warped, vis_contour
+    return warped, vis_contour, card_quad
+
+
+def quad_bbox(quad: Optional[np.ndarray], shape: Tuple[int, ...]) -> Tuple[int, int, int, int]:
+    """Bounding box sumbu-sejajar dari 4 titik sudut kartu; seluruh citra bila tidak ada."""
+    h, w = shape[:2]
+    if quad is None:
+        return 0, 0, w, h
+    x1, y1 = np.floor(quad.min(axis=0)).astype(int)
+    x2, y2 = np.ceil(quad.max(axis=0)).astype(int)
+    return max(0, int(x1)), max(0, int(y1)), min(w, int(x2)), min(h, int(y2))
 
 
 def extract_corner_roi(warped_bgr: np.ndarray) -> np.ndarray:
@@ -129,20 +153,24 @@ def predict_card_image(bgr_img: np.ndarray, model: dict) -> CardPredictionResult
     """Inferensi satu citra kartu remi menggunakan SIFT BoVW."""
     t0 = time.perf_counter()
 
-    warped, vis_contour = extract_warped_card(bgr_img)
+    warped, vis_contour, quad = extract_warped_card(bgr_img)
     desc, sift_vis = extract_sift_descriptors(warped)
     feat = build_bovw_feature(warped, desc, model["kmeans"])
 
-    probs = model["clf"].predict_proba(feat.reshape(1, -1))[0]
-    pred_idx = int(np.argmax(probs))
-    label = CARD_CLASSES_52[pred_idx]
-    confidence = float(probs[pred_idx])
+    clf = model["clf"]
+    probs = clf.predict_proba(feat.reshape(1, -1))[0]
+    best = int(np.argmax(probs))
+    class_id = int(clf.classes_[best])  # kolom proba -> class_id data.yaml
+    label = CARD_CLASSES_52[class_id]
+    confidence = float(probs[best])
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     return CardPredictionResult(
         label=label,
+        class_id=class_id,
         confidence=confidence,
+        box=quad_bbox(quad, bgr_img.shape),
         elapsed_ms=elapsed_ms,
         intermediates={
             "contour": vis_contour,

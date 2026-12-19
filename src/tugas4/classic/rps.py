@@ -1,3 +1,5 @@
+"""Metode klasik batu-gunting-kertas: segmentasi kulit (YCbCr+HSV) -> HOG+LBP -> SVM."""
+
 from dataclasses import dataclass
 import time
 from typing import Dict, Tuple
@@ -10,13 +12,15 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.svm import SVC
 
-RPS_CLASSES = ["rock", "scissors", "paper"]
+from ..config import RPS_CLASSES  # urutan = data.yaml: paper, rock, scissors
 
 
 @dataclass
 class RPSPredictionResult:
     label: str
+    class_id: int
     confidence: float
+    box: Tuple[int, int, int, int]  # x1, y1, x2, y2 dari mask tangan (seluruh citra jika kosong)
     elapsed_ms: float
     intermediates: Dict[str, np.ndarray]
 
@@ -53,12 +57,20 @@ def segment_hand(bgr_img: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return hand_mask, segmented
 
 
+def mask_bbox(mask: np.ndarray, pad: int = 10) -> Tuple[int, int, int, int]:
+    """Bounding box area putih pada mask (+padding); seluruh citra bila mask kosong."""
+    h, w = mask.shape[:2]
+    ys, xs = np.where(mask > 0)
+    if len(xs) == 0:
+        return 0, 0, w, h
+    return (max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad),
+            min(w, int(xs.max()) + pad), min(h, int(ys.max()) + pad))
+
+
 def extract_hand_crop(bgr_img: np.ndarray, hand_mask: np.ndarray, out_size: int = 128) -> np.ndarray:
     """Memotong area tangan (atau fallback ke tengah citra jika mask kosong) lalu resize."""
-    ys, xs = np.where(hand_mask > 0)
-    if len(xs) > 0 and len(ys) > 0:
-        x1, x2 = max(0, int(xs.min()) - 10), min(bgr_img.shape[1], int(xs.max()) + 10)
-        y1, y2 = max(0, int(ys.min()) - 10), min(bgr_img.shape[0], int(ys.max()) + 10)
+    if cv2.countNonZero(hand_mask) > 0:
+        x1, y1, x2, y2 = mask_bbox(hand_mask)
         masked = cv2.bitwise_and(bgr_img, bgr_img, mask=hand_mask)
         crop = masked[y1:y2, x1:x2]
     else:
@@ -109,9 +121,10 @@ def predict_rps_image(bgr_img: np.ndarray, model: Pipeline) -> RPSPredictionResu
     feat, hog_vis = extract_rps_features(crop_gray)
 
     probs = model.predict_proba(feat.reshape(1, -1))[0]
-    pred_idx = int(np.argmax(probs))
-    label = RPS_CLASSES[pred_idx]
-    confidence = float(probs[pred_idx])
+    best = int(np.argmax(probs))
+    class_id = int(model.classes_[best])  # kolom proba -> class_id data.yaml
+    label = RPS_CLASSES[class_id]
+    confidence = float(probs[best])
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -121,7 +134,9 @@ def predict_rps_image(bgr_img: np.ndarray, model: Pipeline) -> RPSPredictionResu
 
     return RPSPredictionResult(
         label=label,
+        class_id=class_id,
         confidence=confidence,
+        box=mask_bbox(hand_mask),
         elapsed_ms=elapsed_ms,
         intermediates={
             "mask": mask_vis,
